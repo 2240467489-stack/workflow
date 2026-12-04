@@ -25,7 +25,7 @@ jobs:
           const { setTimeout: delay } = require('node:timers/promises');
 
           async function main() {
-            const cookie = process.env.GLADOS_COOKIE?.trim();
+            const cookie = process.env.GLADOS_COOKIE?.trim().replace(/^cookie:\s*/i, '');
             const userAgent = process.env.GLADOS_USER_AGENT?.trim();
             if (!cookie || !userAgent) {
               throw new Error('请先配置 GLADOS_COOKIE 和 GLADOS_USER_AGENT Secrets');
@@ -57,6 +57,12 @@ jobs:
                 signal: AbortSignal.timeout(30000),
               });
               if (!response.ok) {
+                if (response.status === 401) {
+                  throw new Error('登录已失效：请重新登录官网并更新 GLADOS_COOKIE 和 GLADOS_USER_AGENT');
+                }
+                if (response.headers.get('cf-mitigated') === 'challenge') {
+                  throw new Error('官网要求浏览器验证，请先在浏览器中完成验证后重试');
+                }
                 throw new Error(`${path} 返回 HTTP ${response.status}`);
               }
               for (const header of response.headers.getSetCookie()) {
@@ -66,7 +72,19 @@ jobs:
                   cookies.set(pair.slice(0, separator).trim(), pair.slice(separator + 1));
                 }
               }
-              return response.json();
+              let data;
+              try {
+                data = await response.json();
+              } catch {
+                throw new Error(`${path} 未返回 JSON，可能是登录跳转或浏览器验证页面`);
+              }
+              if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                throw new Error(`${path} 返回了无效的接口数据`);
+              }
+              if (data.code === -2) {
+                throw new Error('登录已失效：请重新登录官网并更新 GLADOS_COOKIE 和 GLADOS_USER_AGENT');
+              }
+              return data;
             }
 
             // 与网页一致：先获取一次性验证参数，再等待至少 2.5 秒。
@@ -74,9 +92,13 @@ jobs:
             if (challenge.code !== 0 || typeof challenge.nonce !== 'string' || !challenge.nonce) {
               throw new Error(`获取签到验证失败：${challenge.message || '未返回有效 nonce'}`);
             }
+            // Turnstile 的令牌绑定本次 nonce，不能用固定 Secret 或省略验证来代替。
+            if (challenge.turnstile) {
+              throw new Error('官网要求 Turnstile 人机验证，本次无法无人值守签到，请在官网完成签到');
+            }
             await delay(3000);
 
-            // 核对日期：2026-11-10；官网前端的 proof 算法可能会变化。
+            // 与官网前端一致（2026-12-04）：无 Turnstile 时同样发送 tsState。
             const proof = createHash('sha256')
               .update(`${challenge.nonce}.glados-observe-v1`, 'utf8')
               .digest('hex');
@@ -84,6 +106,7 @@ jobs:
               token: new URL(base).hostname,
               nonce: challenge.nonce,
               proof,
+              tsState: 'off',
             });
 
             console.log(JSON.stringify({
@@ -96,6 +119,14 @@ jobs:
 
             if (result.code === 4 && result.reason === 'device-mismatch') {
               throw new Error('登录设备不一致：请用同一浏览器重新登录，并同时更新 Cookie 和 User-Agent');
+            }
+            if (result.reason === 'turnstile') {
+              throw new Error('官网拒绝了人机验证，请在官网完成验证和签到');
+            }
+            // 手动签到或重跑工作流后，已签到应当作为幂等成功处理。
+            if (result.repeated === true && !result.reason) {
+              console.log('今日已签到，无需重复提交');
+              return;
             }
             if (result.code !== 0) {
               throw new Error('签到未成功，请查看上方返回信息');
